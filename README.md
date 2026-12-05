@@ -13,7 +13,7 @@ It asks for the Windows password once, puts the key where Windows actually looks
 - `ssh-copy-id` runs `sh` commands on the remote machine. Windows has no `sh`.
 - Windows OpenSSH ignores `%USERPROFILE%\.ssh\authorized_keys` for accounts in the Administrators group. Admin accounts read `C:\ProgramData\ssh\administrators_authorized_keys` instead.
 - sshd silently skips that file unless only Administrators and SYSTEM can access it.
-- sshd also skips a file that starts with a byte-order mark. Writing the key with PowerShell's `echo key > file` gives you a UTF-16 file with one.
+- sshd can't read the file if it's saved as UTF-16, which is what you get from PowerShell 5.1's `echo key > file`.
 
 Each of these makes key login fail with no clear error message.
 
@@ -21,7 +21,7 @@ Each of these makes key login fail with no clear error message.
 
 1. Checks whether the account is an administrator (by SID, so it works in any Windows language) and whether `sshd_config` still sends admins to the shared file.
 2. Adds the key to the right file unless it's already there, and creates the file or the `.ssh` folder if needed.
-3. Rewrites the file as plain UTF-8 if it has a byte-order mark.
+3. Rewrites the file as UTF-8 if it was saved as UTF-16.
 4. Sets the permissions sshd requires: Administrators and SYSTEM for the admin file; you, Administrators and SYSTEM for your own file.
 5. Logs in again with the key only, and tells you whether it worked.
 

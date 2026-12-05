@@ -11,7 +11,7 @@
 # Works from macOS and Linux (bash 3.2+). Nothing to install on Windows.
 set -euo pipefail
 
-VERSION=0.1.0
+VERSION=0.1.1
 prog=${0##*/}
 
 die() { echo "$prog: $*" >&2; exit 1; }
@@ -66,7 +66,10 @@ esac
 if grep -q 'PRIVATE KEY' "$key_file"; then
   die "$key_file is a private key; give the .pub file"
 fi
-keys=$(grep -E '^(ssh-|ecdsa-|sk-)' "$key_file" || true)
+# A key line is a known key type, a base64 blob (always starting AAAA), then
+# an optional comment. Anything else in the file is ignored.
+key_re='^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com) AAAA[0-9A-Za-z+/]+=*( .*)?$'
+keys=$(grep -E "$key_re" "$key_file" || true)
 [ -n "$keys" ] || die "no public key found in $key_file"
 echo "$prog: key: $key_file"
 
@@ -101,13 +104,13 @@ try {
   else { $file = Join-Path $env:USERPROFILE '.ssh\authorized_keys' }
   "target: $file ($why)"
 
-  # A byte-order mark (e.g. UTF-16 from PowerShell's echo/Out-File) makes sshd
-  # skip the file. Key lines always start with ASCII, so a high first byte is one.
+  # sshd cannot read a UTF-16 file, which is what PowerShell 5.1's echo/Out-File
+  # writes. (A UTF-8 byte-order mark is fine; it's dropped on any rewrite.)
   $old = @()
   $fixEnc = $false
   if (Test-Path -LiteralPath $file) {
     $bytes = [IO.File]::ReadAllBytes($file)
-    if ($bytes.Length -and $bytes[0] -ge 0x80) { $fixEnc = $true }
+    if ($bytes.Length -ge 2 -and (($bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) -or ($bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF))) { $fixEnc = $true }
     $old = @([IO.File]::ReadAllText($file) -split "\r?\n" | Where-Object { $_.Trim() })
   }
 
@@ -120,7 +123,7 @@ try {
     if ($have.Contains($f[1])) { "already there: $label" }
     else { $new += $k; [void]$have.Add($f[1]); "adding: $label" }
   }
-  if ($fixEnc) { 'the file has a byte-order mark, which sshd cannot read: rewriting it as plain UTF-8' }
+  if ($fixEnc) { 'the file is saved as UTF-16, which sshd cannot read: rewriting it as UTF-8' }
 
   if ($DryRun) { 'dry run: nothing changed'; exit 0 }
 
