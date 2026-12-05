@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+# ssh-copy-id-win: ssh-copy-id for Windows machines running OpenSSH Server.
+#
+# Plain ssh-copy-id fails against Windows: it runs `sh` on the remote side,
+# and Windows OpenSSH reads admin accounts' keys from a different file
+# (C:\ProgramData\ssh\administrators_authorized_keys) that it ignores unless
+# only Administrators and SYSTEM can access it. This script installs the key
+# in the file Windows actually reads, with the permissions it insists on,
+# then checks that key login works.
+#
+# Works from macOS and Linux (bash 3.2+). Nothing to install on Windows.
+set -euo pipefail
+
+VERSION=0.1.0
+prog=${0##*/}
+
+die() { echo "$prog: $*" >&2; exit 1; }
+
+usage() {
+  cat <<EOF
+Usage: $prog [-n] [-i identity_file] [-p port] [-o ssh_option] [user@]host
+
+Install your SSH public key on a Windows machine running OpenSSH Server, so
+you can log in without a password. Asks for the Windows password once.
+
+  -i file   public key to install (default: newest ~/.ssh/id*.pub)
+  -p port   SSH port
+  -o opt    extra ssh option, as in ssh -o (repeatable)
+  -n        dry run: show where the key would go, change nothing
+  -h        show this help
+  -V        show version
+EOF
+}
+
+key_file=
+dry_run=0
+ssh_args=()
+while getopts ":i:p:o:nhV" opt; do
+  case $opt in
+    i) key_file=$OPTARG ;;
+    p) ssh_args+=(-p "$OPTARG") ;;
+    o) ssh_args+=(-o "$OPTARG") ;;
+    n) dry_run=1 ;;
+    h) usage; exit 0 ;;
+    V) echo "$prog $VERSION"; exit 0 ;;
+    :) die "option -$OPTARG needs a value" ;;
+    *) die "unknown option -$OPTARG (see -h)" ;;
+  esac
+done
+shift $((OPTIND - 1))
+[ $# -eq 1 ] || { usage >&2; exit 2; }
+target=$1
+
+command -v gzip >/dev/null || die "gzip is required"
+
+# --- pick the public key -----------------------------------------------------
+if [ -z "$key_file" ]; then
+  key_file=$(ls -t "$HOME"/.ssh/id*.pub 2>/dev/null | head -n 1) || true
+  [ -n "$key_file" ] || die "no ~/.ssh/id*.pub found: create one with ssh-keygen, or pass -i"
+fi
+case $key_file in
+  *.pub) ;;
+  *) if [ -f "$key_file.pub" ]; then key_file=$key_file.pub; fi ;;
+esac
+[ -r "$key_file" ] || die "cannot read $key_file"
+if grep -q 'PRIVATE KEY' "$key_file"; then
+  die "$key_file is a private key; give the .pub file"
+fi
+keys=$(grep -E '^(ssh-|ecdsa-|sk-)' "$key_file" || true)
+[ -n "$keys" ] || die "no public key found in $key_file"
+echo "$prog: key: $key_file"
+
+# --- the PowerShell that runs on the Windows side ------------------------------
+# Keys travel base64-encoded inside it, so no key text can break the quoting.
+# Lines starting with # are stripped before sending, so keep comments on their
+# own lines.
+read -r -d '' ps <<'PS' || true
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
+$DryRun = __DRYRUN__
+try {
+  $keys = @([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__KEYS__')) -split "`n" |
+    ForEach-Object { $_.Trim() } | Where-Object { $_ })
+
+  # Admin accounts read ProgramData\ssh\administrators_authorized_keys, as long
+  # as sshd_config keeps the default "Match Group administrators" block.
+  $isAdmin = [bool](@(whoami /groups) -match 'S-1-5-32-544')
+  $useAdmin = $false
+  $why = 'standard account'
+  if ($isAdmin) {
+    $useAdmin = $true
+    $why = 'admin account'
+    $cfg = Join-Path $env:ProgramData 'ssh\sshd_config'
+    if (Test-Path -LiteralPath $cfg) {
+      $useAdmin = [bool](@(Get-Content -LiteralPath $cfg) -match '^\s*AuthorizedKeysFile\s.*administrators_authorized_keys')
+      if (-not $useAdmin) { $why = 'admin account, but sshd_config sends admins to their own file' }
+    }
+  }
+  if ($useAdmin) { $file = Join-Path $env:ProgramData 'ssh\administrators_authorized_keys' }
+  else { $file = Join-Path $env:USERPROFILE '.ssh\authorized_keys' }
+  "target: $file ($why)"
+
+  # A byte-order mark (e.g. UTF-16 from PowerShell's echo/Out-File) makes sshd
+  # skip the file. Key lines always start with ASCII, so a high first byte is one.
+  $old = @()
+  $fixEnc = $false
+  if (Test-Path -LiteralPath $file) {
+    $bytes = [IO.File]::ReadAllBytes($file)
+    if ($bytes.Length -and $bytes[0] -ge 0x80) { $fixEnc = $true }
+    $old = @([IO.File]::ReadAllText($file) -split "\r?\n" | Where-Object { $_.Trim() })
+  }
+
+  $have = New-Object 'System.Collections.Generic.HashSet[string]'
+  foreach ($line in $old) { foreach ($t in (-split $line)) { if ($t -like 'AAAA*') { [void]$have.Add($t) } } }
+  $new = @()
+  foreach ($k in $keys) {
+    $f = -split $k
+    $label = (@($f[0]) + @($f | Select-Object -Skip 2)) -join ' '
+    if ($have.Contains($f[1])) { "already there: $label" }
+    else { $new += $k; [void]$have.Add($f[1]); "adding: $label" }
+  }
+  if ($fixEnc) { 'the file has a byte-order mark, which sshd cannot read: rewriting it as plain UTF-8' }
+
+  if ($DryRun) { 'dry run: nothing changed'; exit 0 }
+
+  if ($new.Count -or $fixEnc) {
+    $dir = Split-Path -Parent $file
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $text = ((@($old) + @($new)) -join "`r`n") + "`r`n"
+    [IO.File]::WriteAllText($file, $text, (New-Object Text.UTF8Encoding $false))
+  }
+
+  # sshd ignores the file if anyone else can access it.
+  & icacls $file /reset | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "icacls could not reset permissions on $file" }
+  if ($useAdmin) {
+    $grants = '/grant', '*S-1-5-32-544:F', '/grant', '*S-1-5-18:F'
+    $who = 'Administrators and SYSTEM'
+  } else {
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $grants = '/grant', "*${me}:F", '/grant', '*S-1-5-18:F', '/grant', '*S-1-5-32-544:F'
+    $who = 'you, Administrators and SYSTEM'
+  }
+  & icacls $file /inheritance:r @grants | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "icacls could not set permissions on $file" }
+  "permissions: only $who can access the file"
+  'SSH-COPY-ID-WIN-DONE'
+} catch {
+  "error: $($_.Exception.Message)"
+  exit 1
+}
+PS
+
+keys_b64=$(printf '%s\n' "$keys" | base64 | tr -d '\n')
+if [ "$dry_run" -eq 1 ]; then dry='$true'; else dry='$false'; fi
+ps=${ps//__KEYS__/$keys_b64}
+ps=${ps//__DRYRUN__/$dry}
+# cmd.exe refuses command lines over 8191 characters, so the script travels
+# gzipped and base64-encoded behind a small loader. The loader has no $, ",
+# backtick or cmd.exe metacharacter, so it reaches PowerShell intact whether
+# the remote shell is cmd.exe or PowerShell.
+payload=$(printf '%s\n' "$ps" | grep -v '^[[:space:]]*#' | gzip -9n | base64 | tr -d '\n')
+loader="iex ((New-Object IO.StreamReader((New-Object IO.Compression.GZipStream((New-Object IO.MemoryStream(,[Convert]::FromBase64String('$payload'))),[IO.Compression.CompressionMode]::Decompress)))).ReadToEnd())"
+remote_cmd="powershell -NoProfile -NonInteractive -Command \"$loader\""
+[ ${#remote_cmd} -le 8000 ] || die "too many keys in $key_file for one go; split them into separate files"
+
+# --- install ------------------------------------------------------------------
+echo "$prog: connecting to $target (enter the Windows password if asked)"
+set +e
+out=$(ssh -n ${ssh_args[@]+"${ssh_args[@]}"} -- "$target" "$remote_cmd")
+status=$?
+set -e
+out=${out//$'\r'/}
+if [ -n "$out" ]; then
+  printf '%s\n' "$out" | grep -v '^SSH-COPY-ID-WIN-DONE$' | sed 's/^/  /'
+fi
+
+if [ "$status" -eq 255 ]; then
+  die "could not log in to $target"
+elif [ "$status" -ne 0 ]; then
+  case $out in
+    *"error: "*) die "failed on $target" ;;
+    *) die "the remote command failed. Is $target a Windows machine with OpenSSH Server? For Linux and macOS hosts, use ssh-copy-id." ;;
+  esac
+fi
+[ "$dry_run" -eq 1 ] && exit 0
+case $out in
+  *SSH-COPY-ID-WIN-DONE*) ;;
+  *) die "unexpected reply from $target; the key may not be installed" ;;
+esac
+
+# --- check that key login now works -------------------------------------------
+verify_args=(-n -o BatchMode=yes -o PreferredAuthentications=publickey -o ConnectTimeout=10)
+private=${key_file%.pub}
+if [ -f "$private" ]; then verify_args+=(-o IdentitiesOnly=yes -i "$private"); fi
+if ssh "${verify_args[@]}" ${ssh_args[@]+"${ssh_args[@]}"} -- "$target" exit >/dev/null 2>&1; then
+  echo "$prog: done. Key login works: ssh $target"
+else
+  echo "$prog: the key is installed, but a key-only login still fails." >&2
+  echo "  If the key has a passphrase, run ssh-add first, then: ssh $target" >&2
+  echo "  Otherwise, check the sshd log on Windows: Event Viewer > Applications and Services Logs > OpenSSH" >&2
+  exit 1
+fi
