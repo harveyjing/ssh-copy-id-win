@@ -29,6 +29,14 @@ Nothing needs to be installed on Windows. The script uses the built-in Windows P
 
 ## Install
 
+With [Homebrew](https://brew.sh) (macOS or Linux):
+
+```sh
+brew install harveyjing/tap/ssh-copy-id-win
+```
+
+Or download the script:
+
 ```sh
 mkdir -p ~/.local/bin
 curl -fsSLo ~/.local/bin/ssh-copy-id-win https://raw.githubusercontent.com/harveyjing/ssh-copy-id-win/main/ssh-copy-id-win
